@@ -15,49 +15,16 @@ final class SideloadedTextTracks {
 
   let tracks: [Track]
   var selectedIndex: Int?
-  // The composition reads the tracks from these files while the item plays
-  private let files: DownloadedSubtitleFiles
 
-  init(tracks: [Track], files: DownloadedSubtitleFiles) {
+  init(tracks: [Track]) {
     self.tracks = tracks
     self.selectedIndex = tracks.isEmpty ? nil : 0
-    self.files = files
   }
 
   func apply(to item: AVPlayerItem) {
     for (index, track) in tracks.enumerated() {
       item.tracks.first { $0.assetTrack?.trackID == track.trackID }?.isEnabled =
         index == selectedIndex
-    }
-  }
-}
-
-/// Local copies of remote subtitle files, deleted when nothing holds them any more: with the
-/// item, or at the end of a composition that failed or was cancelled.
-final class DownloadedSubtitleFiles {
-  private var urls: [URL] = []
-
-  /// AVURLAsset reads a remote file in byte ranges and fails ("Operation Stopped") on a host
-  /// that ignores Range requests, so the file is downloaded first, as HLSSubtitleInjector does,
-  /// and AVFoundation reads the local copy.
-  func download(_ url: URL, headers: [String: String]) async throws -> URL {
-    let (data, response) = try await URLSession.shared.data(
-      for: URLRequest(url: url, headers: headers))
-    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-    guard 200...299 ~= status else {
-      throw SourceError.invalidUri(uri: "Subtitle request failed with status \(status)").error()
-    }
-    // The extension tells AVFoundation that the file is WebVTT
-    let file = FileManager.default.temporaryDirectory
-      .appendingPathComponent("rnv-subtitle-\(UUID().uuidString).vtt")
-    try data.write(to: file)
-    urls.append(file)
-    return file
-  }
-
-  deinit {
-    for url in urls {
-      try? FileManager.default.removeItem(at: url)
     }
   }
 }
@@ -102,14 +69,13 @@ enum ExternalSubtitlesUtils {
     }
 
     // The source's headers (e.g. auth cookies) also for its subtitles
-    let headers = config.headers ?? [:]
-    let subtitles: [(NativeExternalSubtitle, URL)] = try supportedSubtitles.map { subtitle in
+    let assetOptions = ["AVURLAssetHTTPHeaderFieldsKey": config.headers ?? [:]]
+    let subtitles: [(NativeExternalSubtitle, AVURLAsset)] = try supportedSubtitles.map { subtitle in
       guard let url = URL(string: subtitle.uri) else {
         throw PlayerError.invalidTrackUrl(url: subtitle.uri).error()
       }
-      return (subtitle, url)
+      return (subtitle, AVURLAsset(url: url, options: assetOptions))
     }
-    let downloadedFiles = DownloadedSubtitleFiles()
 
     let mainDuration = try await asset.load(.duration)
 
@@ -135,23 +101,17 @@ enum ExternalSubtitlesUtils {
 
     var sideloaded: [SideloadedTextTracks.Track] = []
 
-    for (subtitle, url) in subtitles {
+    for (subtitle, subtitleAsset) in subtitles {
       // A subtitle file that can't be loaded (404, server down, not WebVTT) doesn't block
       // the video: it plays without that track, which is then missing from
       // getAvailableTextTracks().
       let track: AVAssetTrack?
       do {
         try Task.checkCancellation()
-        var assetURL = url
-        if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-          assetURL = try await downloadedFiles.download(url, headers: headers)
-        }
-        track = try await AVURLAsset(url: assetURL).loadTracks(withMediaType: .text).first
+        track = try await subtitleAsset.loadTracks(withMediaType: .text).first
       } catch is CancellationError {
         throw CancellationError()
       } catch {
-        // A cancelled download fails with URLError.cancelled
-        try Task.checkCancellation()
         print("[ReactNativeVideo] Skipping external subtitle \(subtitle.uri): \(error.localizedDescription)")
         continue
       }
@@ -192,7 +152,7 @@ enum ExternalSubtitlesUtils {
 
     let playerItem = await AVPlayerItem(asset: composition)
     if !sideloaded.isEmpty {
-      playerItem.sideloadedTextTracks = SideloadedTextTracks(tracks: sideloaded, files: downloadedFiles)
+      playerItem.sideloadedTextTracks = SideloadedTextTracks(tracks: sideloaded)
     }
     return playerItem
   }
